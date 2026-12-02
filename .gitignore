@@ -21,3 +21,6 @@ data/**
 
 # Documentos 
 docs/informe_control_calidad.md
+
+# Fixtures reales de los tests
+!tests/data/*.grib

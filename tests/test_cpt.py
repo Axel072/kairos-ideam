@@ -3,7 +3,7 @@ import pytest
 import xarray as xr
 
 from ideam_seasonal import cpt, homogenize
-from test_homogenize import _lagged_ds
+from test_homogenize import _dense_ds
 
 
 def _field(values, years=(1993, 1994)):
@@ -35,29 +35,31 @@ def test_ensemble_is_equal_weight_mean():
     np.testing.assert_allclose(out.values, 1.5)
 
 
+def test_ensemble_does_not_fill_nan_silently():
+    a = _field(np.zeros((2, 2, 2)))
+    b = _field(np.full((2, 2, 2), 3.0))
+    b[0, 0, 0] = np.nan
+    with pytest.raises(ValueError, match="tiene NaN"):
+        cpt.ensemble({"a": a, "b": b})
+
+
 def test_ensemble_rejects_different_grid():
     b = _field(np.zeros((2, 2, 2))).assign_coords(lon=[-72.5, -71.5])
     with pytest.raises(ValueError):
         cpt.ensemble({"a": _field(np.zeros((2, 2, 2))), "b": b})
 
 
-def test_reduce_lagged_temperature_in_celsius():
-    ds = _lagged_ds()
-    ds["tprate"] = ds["tprate"].where(ds["tprate"].isnull(), 300.0)
+def test_reduce_dense_temperature_in_celsius():
+    ds = _dense_ds()
+    ds["tprate"] = xr.full_like(ds["tprate"], 300.0)
     ds["tprate"].attrs["units"] = "K"
-    out = homogenize.reduce_lagged(ds, 5, 6)
+    out = homogenize.reduce_dense(ds, "indexing_time", 5, 6)
     assert "tas" in out and out["tas"].attrs["units"] == "Celsius"
     np.testing.assert_allclose(out["tas"].values, 300.0 - 273.15)
 
 
-def test_reduce_lagged_single_start_without_time_dim():
-    ds = _lagged_ds().isel(number=[0], time=0)
-    out = homogenize.reduce_lagged(ds, 5, 6)
-    assert out["pr"].sizes["year"] == 1 and not out["pr"].isnull().any()
-
-
 def test_season_mean_averages_members_and_leads():
-    out = homogenize.reduce_lagged(_lagged_ds(), 5, 6)
+    out = homogenize.reduce_dense(_dense_ds(), "indexing_time", 5, 6)
     m = cpt.season_mean(out, [2, 3, 4])
     np.testing.assert_allclose(m.values, np.mean([2, 3, 4, 102, 103, 104]))
 
@@ -73,3 +75,48 @@ def test_write_log_reports_members(tmp_path):
     assert "| ncep | 2 | 24 | 120 | X.txt | Z.txt |" in text
     assert "2026-11/2027-01" in text and "1993–1994" in text
     assert "N 6, W -76, S 0, E -70" in text
+
+
+def test_write_log_says_when_longitudes_were_converted(tmp_path):
+    cfg = {"centres": {"ncep": {"system": "2"}, "dwd": {"system": "22"}}, "cpt": {"regions": {}},
+           "area": {"north": 6, "west": -76, "south": 0, "east": -70}}
+    files = {c: {"X": tmp_path / "X.txt", "Z": tmp_path / "Z.txt"} for c in ("ncep", "dwd")}
+    region = cpt.resolve_region(cfg, "global")
+    log = cpt.write_log(tmp_path / "r.md", cfg, "precipitation", 2026, 11, [2, 3, 4], region,
+                        ["ncep", "dwd"], {"ncep": (24, 124), "dwd": (30, 50)}, files,
+                        _field(np.zeros((2, 2, 2))),
+                        lon_original={"ncep": "0..360", "dwd": "0..360"})
+    assert "| Longitudes | dwd, ncep: el CDS las entregó en 0..360 y se convirtieron a -180..180 |"         in log.read_text(encoding="utf-8")
+    log = cpt.write_log(tmp_path / "r2.md", cfg, "precipitation", 2026, 11, [2, 3, 4], region,
+                        ["ncep", "dwd"], {"ncep": (24, 124), "dwd": (30, 50)}, files,
+                        _field(np.zeros((2, 2, 2))),
+                        lon_original={"ncep": "-180..180", "dwd": "-180..180"})
+    assert "con signo (-180..180) en el CDS; sin conversión" in log.read_text(encoding="utf-8")
+
+
+def _log_text(tmp_path, nmme_lon):
+    cfg = {"centres": {"ncep": {"system": "2"}, "dwd": {"system": "22"}}, "cpt": {"regions": {}},
+           "area": {"north": 6, "west": -76, "south": 0, "east": -70}}
+    files = {c: {"X": tmp_path / "X.txt", "Z": tmp_path / "Z.txt"} for c in ("ncep", "dwd", "nmme")}
+    log = cpt.write_log(tmp_path / "r3.md", cfg, "precipitation", 2026, 11, [2, 3, 4],
+                        cpt.resolve_region(cfg, "global"), ["ncep", "dwd"],
+                        {"ncep": (24, 124), "dwd": (30, 50)}, files, _field(np.zeros((2, 2, 2))),
+                        nmme_status={"A": "entra"}, lon_original={"ncep": "-180..180", "dwd": "-180..180"},
+                        nmme_lon=nmme_lon)
+    return log.read_text(encoding="utf-8")
+
+
+def test_check_years_detects_a_missing_year_in_the_middle():
+    cpt.check_years("ncep", [1993, 1994, 1995], 1993, 1995)
+    with pytest.raises(ValueError, match=r"faltan \[1994\]"):
+        cpt.check_years("ncep", [1993, 1995], 1993, 1995)  # mismo primer y último año
+    with pytest.raises(ValueError, match="no cubre 1993–1996"):
+        cpt.check_years("ncep", [1993, 1994, 1995], 1993, 1996)
+
+
+def test_write_log_nmme_longitudes_follow_the_received_grid(tmp_path):
+    text = _log_text(tmp_path, {"A": "-180..180", "B": "-180..180"})
+    assert "NMME (IRI): A, B ya con signo |" in text
+    text = _log_text(tmp_path, {"A": "0..360", "B": "-180..180"})
+    assert "NMME (IRI): A en 0..360 y convertidos a -180..180; B ya con signo" in text
+    assert "0..359" not in text

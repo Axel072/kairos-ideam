@@ -9,9 +9,8 @@ import numpy as np
 import xarray as xr
 
 from ideam_seasonal import nmme
-from ideam_seasonal.common import (Region, load_config, open_grib, predictand_path,
-                                   resolve_region)
-from ideam_seasonal.homogenize import monthly_mean, reduce_lagged
+from ideam_seasonal.common import Region, load_config, predictand_path, resolve_region
+from ideam_seasonal.homogenize import monthly_mean, reduce_grib
 from ideam_seasonal.ingest import download, forecast_unavailable, latest_forecast
 from ideam_seasonal.verify import verify, verify_predictand
 
@@ -23,6 +22,15 @@ ENSEMBLE_C = "promedio_nmme"
 
 def season_mean(ds: xr.Dataset, leads: list[int]) -> xr.DataArray:
     return monthly_mean(ds).sel(lead=leads).mean("lead", keep_attrs=True)
+
+
+def check_years(name: str, years, y0: int, y1: int) -> None:
+    """El hindcast debe tener todos los años y0..y1, sin saltos en medio."""
+    got = [int(v) for v in years]
+    if got != list(range(y0, y1 + 1)):
+        missing = sorted(set(range(y0, y1 + 1)) - set(got))
+        raise ValueError(f"{name}: el hindcast descargado no cubre {y0}–{y1}"
+                         + (f" (faltan {missing})" if missing else f" (años {got[:3]}…)"))
 
 
 def season_label(year: int, start_month: int, leads: list[int]) -> str:
@@ -63,16 +71,35 @@ def ensemble(fields: dict[str, xr.DataArray]) -> xr.DataArray:
         for coord in ("year", "lat", "lon"):
             if not np.allclose(da[coord], ref[coord]):
                 raise ValueError(f"{name}: '{coord}' distinto; no se promedia")
-    out = xr.concat(list(fields.values()), dim="model").mean("model", keep_attrs=True)
+        if not np.isfinite(da.values).all():
+            raise ValueError(f"{name}: tiene NaN; no se promedia (se rellenaría con los demás modelos)")
+    out = xr.concat(list(fields.values()), dim="model").mean("model", keep_attrs=True, skipna=False)
     out.attrs = ref.attrs
     return out
+
+
+def _lon_text(lon_original: dict[str, str], nmme_lon: dict[str, str] | None = None) -> str:
+    conv = sorted(c for c, o in lon_original.items() if o == "0..360")
+    text = (f"{', '.join(conv)}: el CDS las entregó en 0..360 y se convirtieron a -180..180"
+            if conv else "con signo (-180..180) en el CDS; sin conversión")
+    others = sorted(set(lon_original) - set(conv))
+    if conv and others:
+        text += f"; {', '.join(others)}: ya con signo"
+    if nmme_lon:
+        conv = sorted(m for m, o in nmme_lon.items() if o == "0..360")
+        signed = sorted(set(nmme_lon) - set(conv))
+        parts = ([f"{', '.join(conv)} en 0..360 y convertidos a -180..180"] if conv else []) +                 ([f"{', '.join(signed)} ya con signo"] if signed else [])
+        text += "; NMME (IRI): " + "; ".join(parts)
+    return text
 
 
 def write_log(path: Path, cfg: dict, variable: str, year: int, month: int, leads: list[int],
               region: Region, centres: list[str], members: dict, files: dict,
               grid: xr.DataArray, predictand: Path | None = None,
               command: str | None = None, start_mode: str = "más reciente",
-              nmme_status: dict[str, str] | None = None) -> Path:
+              nmme_status: dict[str, str] | None = None,
+              lon_original: dict[str, str] | None = None,
+              nmme_lon: dict[str, str] | None = None) -> Path:
     y0, y1 = (int(v) for v in grid["year"].values[[0, -1]])
     corrida = "A" if len(centres) == 1 else "A, B y C" if nmme_status else "A y B"
     y_text = (f"{predictand.name} (verificado)" if predictand
@@ -89,6 +116,8 @@ def write_log(path: Path, cfg: dict, variable: str, year: int, month: int, leads
              f"| Temporada | {season_label(year, month, leads)} (leads {', '.join(map(str, leads))}) |",
              f"| Región | {region.name}: {region.bounds()} |",
              f"| Rejilla | {grid.sizes['lat']} × {grid.sizes['lon']} celdas |",
+             *([f"| Longitudes | {_lon_text(lon_original, nmme_lon)} |"]
+               if lon_original else []),
              f"| Años del hindcast | {y0}–{y1} |",
              f"| Predictando (Y) | {y_text} |",
              "",
@@ -171,15 +200,15 @@ def build(centres: list[str], variable: str = "precipitation", force: bool = Fal
         if not verify(p):
             raise ValueError(f"{p.name} no pasó la verificación; no se escriben archivos CPT")
 
-    x, z, members = {}, {}, {}
+    x, z, members, lon_original = {}, {}, {}, {}
     for c in centres:
-        hx = reduce_lagged(open_grib(x_raw[c]), month, n_leads).sel(year=slice(y0, y1))
-        if [int(hx["year"][0]), int(hx["year"][-1])] != [y0, y1]:
-            raise ValueError(f"{c}: el hindcast descargado no cubre {y0}–{y1}")
-        hz = reduce_lagged(open_grib(z_raw[c]), month, n_leads)
+        hx = reduce_grib(x_raw[c], month, n_leads).sel(year=slice(y0, y1))
+        check_years(c, hx["year"].values, y0, y1)
+        hz = reduce_grib(z_raw[c], month, n_leads)
         members[c] = (hx.sizes["member"], hz.sizes["member"])
+        lon_original[c] = hx.attrs["lon_original"]
         x[c], z[c] = season_mean(hx, leads), season_mean(hz, leads)
-    nmme_status = None
+    nmme_status = nmme_lon = None
     if len(centres) > 1:
         x[ENSEMBLE], z[ENSEMBLE] = ensemble(x), ensemble(z)
         if use_nmme and "nmme" in cfg:
@@ -188,6 +217,7 @@ def build(centres: list[str], variable: str = "precipitation", force: bool = Fal
             x[nmme.NAME], z[nmme.NAME], nmme_status = nmme.build(
                 cfg, variable, month, year, (y0, y1), leads, reg, ref["lat"].values,
                 ref["lon"].values, force=force)
+            nmme_lon = x[nmme.NAME].attrs["lon_original"]
             for m, st in nmme_status.items():
                 print(f"  {m}: {st}")
             members_c = [*centres, nmme.NAME]
@@ -208,7 +238,8 @@ def build(centres: list[str], variable: str = "precipitation", force: bool = Fal
                        for kind, data in (("X", x), ("Z", z))}
     log = write_log(out_dir / f"registro_{tag}.md", cfg, variable, year, month, leads, reg,
                     centres, members, files, x[centres[0]], predictand=y_path,
-                    command=command, start_mode=start_mode, nmme_status=nmme_status)
+                    command=command, start_mode=start_mode, nmme_status=nmme_status,
+                    lon_original=lon_original, nmme_lon=nmme_lon)
     written = [p for f in files.values() for p in f.values()] + [log]
     if run_cpt:
         if y_path is None:
@@ -216,8 +247,9 @@ def build(centres: list[str], variable: str = "precipitation", force: bool = Fal
             return written
         from ideam_seasonal.cpt_run import run_all
 
+        labels = [season_label(int(v), month, leads) for v in x[centres[0]]["year"].values]
         results, cpt_log = run_all(files, y_path, out_dir, variable, tag, reg, cfg["cpt_batch"],
-                                   [int(v) for v in x[centres[0]]["year"].values], command)
+                                   labels, command)
         written.append(cpt_log)
         failed = [r.name for r in results if not r.ok]
         if failed:

@@ -42,6 +42,13 @@ def test_open_season_units_years_and_longitudes(tmp_path):
     assert np.allclose(da.values, 26.85) and da.attrs["units"] == "Celsius"
 
 
+def test_open_season_records_the_longitude_convention_it_received(tmp_path):
+    g = nmme.open_season(_nc(tmp_path / "g.nc", [1993]), "precipitation")  # IRI global: 0..359
+    c = nmme.open_season(_nc(tmp_path / "c.nc", [1993], lon=(-83.0, -82.0, -81.0)), "precipitation")
+    assert g.attrs["lon_original"] == "0..360" and c.attrs["lon_original"] == "-180..180"
+    assert g["lon"].values.tolist() == c["lon"].values.tolist() == [-83.0, -82.0, -81.0]
+
+
 def test_open_season_rejects_unknown_units(tmp_path):
     with pytest.raises(ValueError, match="unidad"):
         nmme.open_season(_nc(tmp_path / "t.nc", [1993], "kg/m2"), "precipitation")
@@ -88,6 +95,7 @@ def test_build_averages_complete_models_and_skips_the_rest(tmp_path, monkeypatch
                               np.array([0.5, 1.5]), np.array([-82.5, -81.5]))
     assert status["A"] == "entra" and status["B"].startswith("no entra: hindcast incompleto")
     assert x.shape == (2, 2, 2) and np.allclose(x, 2.0) and np.allclose(z, 4.0)
+    assert x.attrs["lon_original"] == {"A": "0..360"}
 
 
 def test_build_fails_without_models(tmp_path, monkeypatch):
@@ -108,3 +116,24 @@ def test_open_season_drops_height_dimension(tmp_path):
                        "X": [277.0, 278.0]}).to_netcdf(path)
     da = nmme.open_season(path, "temperature")
     assert da.dims == ("year", "lat", "lon") and da.shape == (1, 2, 2)
+
+
+def _build_with(tmp_path, monkeypatch, hind_value, fore_value, years=(1993, 1994)):
+    hind = _nc(tmp_path / "h.nc", list(years), value=hind_value)
+    fore = _nc(tmp_path / "f.nc", [2026], value=fore_value)
+    monkeypatch.setattr(nmme, "download", lambda cfg, m, v, mo, yrs, ls, rg, forecast, force=False:
+                        fore if forecast else hind)
+    return nmme.build({"nmme": {**CFG["nmme"], "models": {"A": CFG["nmme"]["models"]["A"]}}},
+                      "precipitation", 10, 2026, years, [2, 3, 4], REGION,
+                      np.array([0.5, 1.5]), np.array([-82.5, -81.5]))
+
+
+def test_build_distinguishes_nan_from_missing_years(tmp_path, monkeypatch):
+    hind = np.full((2, 1, 3, 3), 2.0)
+    hind[0, 0, 0, 0] = np.nan
+    with pytest.raises(RuntimeError, match=r"hindcast con \d+\.\d% de NaN"):
+        _build_with(tmp_path, monkeypatch, hind, np.full((1, 1, 3, 3), 4.0))
+    fore = np.full((1, 1, 3, 3), 4.0)
+    fore[0, 0, 1, 1] = np.nan
+    with pytest.raises(RuntimeError, match=r"pronóstico con \d+\.\d% de NaN"):
+        _build_with(tmp_path, monkeypatch, np.full((2, 1, 3, 3), 2.0), fore)
