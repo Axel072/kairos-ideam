@@ -13,9 +13,10 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from ideam_seasonal import nmme
 from ideam_seasonal.common import (CENTRES, PRECIP_UNIT_TO_MM_DAY, TEMP_UNIT_TO_C, VARIABLES,
                                    Region, chirps_path, get_units, is_temperature, load_config,
-                                   open_cpt_stations, open_grib, predictand_path, processed_path,
+                                   open_cpt_stations, open_dense, predictand_path, processed_path,
                                    raw_path, resolve_region, unit_factor)
 
 Result = tuple[bool, str]
@@ -66,15 +67,15 @@ def check_temperature(da: xr.DataArray) -> Result:
 
 
 def check_accumulation(da: xr.DataArray) -> Result:
-    """Acumulación por metadatos y por tendencia en la anticipación."""
+    """Acumulación por metadatos y por tendencia en la anticipación (sobre el arreglo denso)."""
     step_type = da.attrs.get("GRIB_stepType")
     if step_type == "accum":
         return False, "GRIB_stepType=accum: desacumular"
     nan_frac = float(da.isnull().mean())
+    lead = _find_dim(da, LEAD_DIMS)
     unit = get_units(da)
     is_rate = unit in PRECIP_UNIT_TO_MM_DAY and PRECIP_UNIT_TO_MM_DAY[unit] is not None
     note = f"stepType={step_type}, unidad '{unit}' ({'tasa' if is_rate else 'no tasa'}), NaN={nan_frac:.1%}"
-    lead = _find_dim(da, LEAD_DIMS)
     if nan_frac > 0.5 or lead is None or da.sizes[lead] < 3:
         return is_rate, note + "; tendencia por anticipación no evaluable"
     curve = da.mean([d for d in da.dims if d != lead]).values * (PRECIP_UNIT_TO_MM_DAY.get(unit) or 1.0)
@@ -84,9 +85,9 @@ def check_accumulation(da: xr.DataArray) -> Result:
 
 
 def verify(path: Path, var: str | None = None) -> bool:
-    ds = open_grib(path)
+    ds, _ = open_dense(path)
     var = var or next(iter(ds.data_vars))
-    da = ds[var]
+    da = ds[var].load()  # denso: una sola lectura para todos los chequeos
     print(f"{path.name}  var={var}  dims={dict(da.sizes)}")
     if is_temperature(da):
         results = {
@@ -230,8 +231,9 @@ def _homogenized_section(processed: Path, variable: str, month: int, y0: int, y1
         L.append(f"| {n} | `{dict(da.sizes)}` | {float(da.isnull().mean()):.1%} | 1° |")
     nat = xr.open_dataset(path, group="chirps")["pr"]
     L.append(f"| chirps | `{dict(nat.sizes)}` | {float(nat.isnull().mean()):.1%} | 0,05° (nativo) |")
-    L += ["", "Reducción: `year` = año de la inicialización, `member` = `number`, `lead` = "
-          "`forecastMonth`. **Mapeo anticipación ↔ mes (verificado con `forecastMonth` y "
+    L += ["", "Reducción: `year` = año del inicio nominal (`indexing_time`; en un lagged es el "
+          "primer día del mes de inicio, aunque algunas inicializaciones caigan antes), "
+          "`member` = `number`, `lead` = `forecastMonth`. **Mapeo anticipación ↔ mes (verificado con `forecastMonth` y "
           "`validityDate` de los tres GRIB):** lead 1 = el mes de la inicialización (mayo); "
           "`valid_time` marca el FIN del periodo (1 jun), por eso el mes de CHIRPS que le "
           "corresponde es `mes de inicio + lead - 1`. CHIRPS se promedió a la celda de 1° de los "
@@ -247,6 +249,54 @@ def _homogenized_section(processed: Path, variable: str, month: int, y0: int, y1
     return L + [""]
 
 
+def _nmme_point(cfg: dict, raw: Path, region: Region, month: int, years: tuple[int, int],
+                leads: list[int], variable: str = "precipitation") -> tuple[float | None, list[str]]:
+    """Media de los modelos NMME con hindcast completo en POINT (mm/día) y una nota por modelo."""
+    vals, notes = [], []
+    expected = list(range(years[0], years[1] + 1))
+    for model in cfg["nmme"]["models"]:
+        try:
+            path = nmme.download(cfg, model, variable, month, years, leads, region, False,
+                                 out_dir=raw)
+            hx = nmme.open_season(path, variable).sel(year=slice(*years))
+        except nmme.Unavailable as e:
+            notes.append(f"{model}: no entra ({e})")
+            continue
+        except (OSError, RuntimeError, ValueError) as e:  # red o archivo inválido: se informa
+            notes.append(f"{model}: error {type(e).__name__}: {str(e)[:80]}")
+            continue
+        if hx["year"].values.tolist() != expected or not np.isfinite(hx.values).all():
+            notes.append(f"{model}: no entra (hindcast incompleto o con NaN)")
+            continue
+        v = float(nmme.to_grid(hx, np.array([POINT["lat"]]), np.array([POINT["lon"]])).mean())
+        vals.append(v)
+        notes.append(f"{model}: entra ({v:.2f} mm/día)")
+    return (float(np.mean(vals)) if vals else None), notes
+
+
+def _season_section(processed: Path, raw: Path, cfg: dict, region: Region, variable: str,
+                    month: int, y0: int, y1: int) -> list[str]:
+    leads = cfg["cpt"]["season_leads"]
+    path = processed_path(processed, variable, month, region)
+    pt = {"lat": POINT["lat"], "lon": POINT["lon"]}
+    g = {n: xr.open_dataset(path, group=n)["pr"] for n in ("ncep", "dwd", "bom", "chirps_1deg")}
+    months = [int(m) for m in g["ncep"]["target_month"].sel(lead=leads)]
+    vals = {n: float(g[n].sel(lead=leads, **pt).mean()) for n in g}
+    nm, notes = _nmme_point(cfg, raw, region, month, (y0, y1), leads)
+    L = ["", f"### Un mismo punto y temporada, con NMME (mm/día; lat {POINT['lat']}, lon "
+             f"{POINT['lon']}; leads {leads[0]}–{leads[-1]}, meses {months[0]}–{months[-1]}; "
+             f"media {y0}–{y1}, de todos los miembros y leads)", "",
+         "| NCEP | DWD | BOM | CHIRPS (1°) | NMME |", "|---|---|---|---|---|",
+         "| " + " | ".join(f"{vals[n]:.2f}" for n in ("ncep", "dwd", "bom", "chirps_1deg"))
+         + f" | {f'{nm:.2f}' if nm is not None else 'no disponible'} |", "",
+         "NMME (IRI Data Library, interpolado bilinealmente al punto; promedio simple de los "
+         "modelos con hindcast completo; sus unidades se convierten con la tabla de `nmme.py`):", ""]
+    L += [f"- {n}" for n in notes]
+    if nm is None:
+        L.append("- NMME no disponible en esta corrida: no se inventa el valor.")
+    return L + [""]
+
+
 def build_report(raw: Path = Path("data") / "raw", processed: Path = Path("data") / "processed",
                  out: Path = Path("docs") / "informe_control_calidad.md",
                  variable: str = "precipitation") -> Path:
@@ -257,8 +307,8 @@ def build_report(raw: Path = Path("data") / "raw", processed: Path = Path("data"
     fc = {}
     for c in CENTRES:
         path = raw_path(raw, c, variable, month, region)
-        ds = open_grib(path)
-        da = ds[next(iter(ds.data_vars))]
+        ds, _ = open_dense(path, month)
+        da = ds[next(iter(ds.data_vars))].load()
         fc[c] = {
             "units": get_units(da), "step_type": da.attrs.get("GRIB_stepType"),
             "data_type": da.attrs.get("GRIB_dataType"), "dims": dict(da.sizes),
@@ -276,7 +326,7 @@ def build_report(raw: Path = Path("data") / "raw", processed: Path = Path("data"
          f"Punto de comparación: lat {POINT['lat']}, lon {POINT['lon']} (celda de 1°). "
          f"CHIRPS: {len(chirps_paths)} años descargados.", "",
          "## 1. Las tres trampas por fuente", "",
-         "| Fuente | Unidad declarada | Tipo (GRIB) | Acumulada | Longitudes | Latitudes | Dims cfgrib | NaN |",
+         "| Fuente | Unidad declarada | Tipo (GRIB) | Acumulada | Longitudes | Latitudes | Dims (lectura densa) | NaN |",
          "|---|---|---|---|---|---|---|---|"]
     for c, r in fc.items():
         acc = "no (tasa media)" if r["acc_check"][0] else "REVISAR"
@@ -301,15 +351,19 @@ def build_report(raw: Path = Path("data") / "raw", processed: Path = Path("data"
           "- NCEP: ensamble *lagged* de 24 miembros, 6 inicializaciones (6 abr–1 may, 4 ciclos/día).",
           "- DWD: 30 miembros, una sola inicialización (1 may); sin NaN.",
           "- BOM: 27 miembros *lagged*, 9 inicializaciones (23 abr–1 may).",
-          "- NCEP y BOM salen de cfgrib como producto cartesiano `time x step` casi vacío; "
-          "`homogenize.py` los reduce a año x miembro x anticipación (sección 2).", ""]
+          "- Con la apertura por defecto, NCEP y BOM salen de cfgrib como producto cartesiano "
+          "`time x step` casi vacío (>98 % NaN). Se leen con `time_dims=(forecastMonth, "
+          "indexing_time)` (DWD con `time`): arreglo denso sin NaN estructural, de modo que la "
+          "tendencia por anticipación se evalúa en las tres fuentes. `homogenize.py` lo reduce a "
+          "año x miembro x anticipación (sección 2).", ""]
     L += _homogenized_section(processed, variable, month, y0, y1)
+    L += _season_section(processed, raw, cfg, region, variable, month, y0, y1)
     L += ["## 3. Cierre ", "",
           "En un mismo punto y mes las "
           "cuatro fuentes tienen las mismas unidades tras normalizar (mm/día) y el mismo orden "
           "de magnitud, y las tres trampas de ingesta (longitudes, unidades, acumulación) están "
-          "verificadas en las cuatro fuentes (sección 1). La observación abierta es el sesgo "
-          "de NCEP (sección 4).", "",
+          "verificadas en las cuatro fuentes (sección 1); el NMME de la IRI entra en la tabla de "
+          "temporada de la sección 2. La observación abierta es el sesgo de NCEP (sección 4).", "",
           "## 4. Hallazgo ", "",
           "**NCEP sale sistemáticamente más bajo** que CHIRPS en el punto de prueba (2-4x por "
           "debajo según la anticipación; DWD queda en medio y BOM sigue de cerca a CHIRPS)", ""]

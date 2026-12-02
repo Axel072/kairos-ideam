@@ -5,7 +5,7 @@ import pytest
 import xarray as xr
 
 from ideam_seasonal import common, homogenize, ingest
-from test_homogenize import _lagged_ds
+from test_homogenize import _dense_ds
 
 CFG = {"area": {"north": 6, "west": -76, "south": 0, "east": -70},
        "cpt": {"regions": {"colombia": {"north": 14, "west": -82, "south": -5, "east": -66}}}}
@@ -83,7 +83,7 @@ def test_request_area_follows_region():
 
 
 def test_monthly_mean_is_simple_mean_over_members():
-    out = homogenize.reduce_lagged(_lagged_ds(), 5, 6)
+    out = homogenize.reduce_dense(_dense_ds(), "indexing_time", 5, 6)
     m = homogenize.monthly_mean(out)
     assert m.dims == ("year", "lead", "lat", "lon")
     # miembro 0 vale 1..6 y miembro 1 vale 101..106 por lead -> promedio 51..56

@@ -52,7 +52,6 @@ VARIABLES = {
         conversions={"K": (1.0, -273.15), "C": (1.0, 0.0), "degC": (1.0, 0.0)}),
 }
 
-# derivadas del registro (las usa verify.py)
 PRECIP_UNIT_TO_MM_DAY = {u: (c[0] if c else None)
                          for u, c in VARIABLES["precipitation"].conversions.items()}
 TEMP_UNIT_TO_C = {u: c[1] for u, c in VARIABLES["temperature"].conversions.items()}
@@ -174,6 +173,104 @@ def processed_path(out_dir: Path, variable: str, month: int, region: Region) -> 
 
 def open_grib(path: Path) -> xr.Dataset:
     return xr.open_dataset(path, engine="cfgrib", backend_kwargs={"indexpath": ""})
+
+
+# una inicialización lagged es del día nominal o la precede como mucho ~un mes
+MAX_LAG_DAYS = 62
+
+HEADER_KEYS = {"number": "perturbationNumber", "data_date": "dataDate", "indexing_date": "indexingDate",
+               "lead": "forecastMonth", "valid_date": "validityDate", "valid_time": "validityTime"}
+
+
+def grib_headers(path: Path) -> dict[str, np.ndarray]:
+    """Cabeceras de todos los mensajes, sin decodificar valores; -1 si la clave no existe."""
+    import eccodes
+
+    cols: dict[str, list[int]] = {k: [] for k in HEADER_KEYS}
+    with open(path, "rb") as f:
+        while (h := eccodes.codes_grib_new_from_file(f)) is not None:
+            for name, key in HEADER_KEYS.items():
+                try:
+                    cols[name].append(eccodes.codes_get_long(h, key))
+                except eccodes.KeyValueNotFoundError:
+                    cols[name].append(-1)
+            eccodes.codes_release(h)
+    return {k: np.asarray(v, dtype="int64") for k, v in cols.items()}
+
+
+def check_headers(path: Path, ds: xr.Dataset, td: str) -> None:
+    """Lo leído por cfgrib debe ser todo el GRIB, con la anticipación correcta.
+
+    cfgrib descarta sin avisar los mensajes con (miembro, inicio nominal, anticipación) repetidos
+    y la lectura densa no trae `valid_time`.
+    """
+    name = Path(path).name
+    h = grib_headers(path)
+    n = h["number"].size
+    nominal = h["indexing_date"] if td == "indexing_time" else h["data_date"]
+    if (nominal < 0).any():
+        raise ValueError(f"{name}: {int((nominal < 0).sum())} mensajes sin "
+                         f"{'indexingDate' if td == 'indexing_time' else 'dataDate'}")
+    keys = set(zip(h["number"].tolist(), nominal.tolist(), h["lead"].tolist()))
+    n_t = ds[td].size if td in ds.dims else 1
+    dense = ds["number"].size * n_t * ds["forecastMonth"].size
+    if len(keys) != n or n != dense:
+        raise ValueError(
+            f"{name}: {n} mensajes, {len(keys)} claves (miembro, inicio nominal, anticipación) "
+            f"distintas y {dense} campos en la lectura densa; con claves repetidas cfgrib descarta "
+            "mensajes sin avisar (¿números de miembro que se repiten entre inicializaciones?)")
+    dates = pd.to_datetime(np.unique(nominal).astype(str), format="%Y%m%d")
+    dense_dates = pd.DatetimeIndex(np.atleast_1d(ds[td].values)).normalize()
+    if not dates.equals(dense_dates):
+        raise ValueError(f"{name}: inicios nominales de las cabeceras {list(dates[:3])}… distintos "
+                         f"de los de la lectura densa {list(dense_dates[:3])}…")
+    v = h["valid_date"]
+    if ((v % 100) != 1).any() or (h["valid_time"] >= 100).any():  # NCEP: 00:06, 00:12, 00:18
+        raise ValueError(f"{name}: validityDate no cae en el día 1 a las 00 h; mapeo de "
+                         "anticipación dudoso")
+    lead = ((v // 10000) - (nominal // 10000)) * 12 + (v // 100 % 100) - (nominal // 100 % 100)
+    bad = lead != h["lead"]
+    if bad.any():
+        i = int(np.flatnonzero(bad)[0])
+        raise ValueError(
+            f"{name}: forecastMonth no corresponde a validityDate (anticipación 1 = mes de "
+            f"inicio): {int(bad.sum())} mensajes; p. ej. inicio {nominal[i]}, validez {v[i]}, "
+            f"forecastMonth {h['lead'][i]} (esperado {lead[i]})")
+
+
+def open_dense(path: Path, start_month: int | None = None) -> tuple[xr.Dataset, str]:
+    """GRIB denso (number, inicio nominal, forecastMonth, lat, lon); devuelve (ds, dim de tiempo).
+
+    Por defecto un ensamble lagged es un producto cartesiano `number x time x step` casi vacío
+    (cientos de GB en global): se indexa por `indexing_time`, y por `time` si inicia una vez al
+    año (DWD; con `indexing_time` colapsaría los años sin avisar).
+    """
+    t = pd.DatetimeIndex(np.atleast_1d(open_grib(path)["time"].values))  # solo coordenadas
+    lagged = len(t) > len(set(t.year))
+    td = "indexing_time" if lagged else "time"
+    ds = xr.open_dataset(path, engine="cfgrib",
+                         backend_kwargs={"indexpath": "", "time_dims": ("forecastMonth", td)})
+    if td not in ds.coords:
+        raise ValueError(f"{Path(path).name}: cfgrib no entrega '{td}'")
+    if "number" not in ds.dims:
+        raise ValueError(f"{Path(path).name}: sin dimensión 'number' (¿un solo miembro?); no soportado")
+    nominal = pd.DatetimeIndex(np.atleast_1d(ds[td].values))
+    if len(set(nominal.year)) != len(nominal):
+        raise ValueError(f"{Path(path).name}: {td} tiene más de un inicio nominal por año: {nominal}")
+    if lagged:
+        day = t.normalize()  # NCEP inicia el día nominal a las 00:06, 00:12, 00:18
+        i = nominal.searchsorted(day)
+        if (i == len(nominal)).any() or ((nominal[np.minimum(i, len(nominal) - 1)] - day)
+                                         > pd.Timedelta(days=MAX_LAG_DAYS)).any():
+            raise ValueError(f"{Path(path).name}: hay inicializaciones sin inicio nominal en "
+                             f"{td} ({len(nominal)} inicios nominales para {len(t)} inicializaciones)")
+    elif len(nominal) != len(t):
+        raise ValueError(f"{Path(path).name}: {len(nominal)} inicios en {td} y {len(t)} en `time`")
+    if start_month is not None and not ((nominal.month == start_month) & (nominal.day == 1)).all():
+        raise ValueError(f"{Path(path).name}: inicios nominales {nominal} no son el día 1 del "
+                         f"mes {start_month}")
+    check_headers(path, ds, td)
+    return ds, td
 
 
 def open_chirps(path: Path) -> xr.Dataset:

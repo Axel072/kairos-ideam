@@ -81,6 +81,7 @@ def open_season(path: Path, variable: str) -> xr.DataArray:
                        coords={"year": years, "lat": ds["Y"].values, "lon": lon})
     out = out.sortby("lon").sortby("lat")
     out.attrs["units"] = VARIABLES[variable].units
+    out.attrs["lon_original"] = "0..360" if float(ds["X"].max()) > 180 else "-180..180"
     return out
 
 
@@ -105,7 +106,7 @@ def build(cfg: dict, variable: str, month: int, forecast_year: int, years: tuple
           force: bool = False) -> tuple[xr.DataArray, xr.DataArray, dict[str, str]]:
     """Promedio simple de los modelos NMME que cubren el hindcast y el pronóstico."""
     lo, hi = VARIABLES[variable].plausible
-    x, z, status = [], [], {}
+    x, z, status, lon_original = [], [], {}, {}
     for model in cfg["nmme"]["models"]:
         try:
             px = download(cfg, model, variable, month, years, leads, region, False, force)
@@ -117,11 +118,17 @@ def build(cfg: dict, variable: str, month: int, forecast_year: int, years: tuple
         hx, hz = open_season(px, variable), open_season(pz, variable)
         hx = hx.sel(year=slice(*years))
         expected = list(range(years[0], years[1] + 1))
-        if hx["year"].values.tolist() != expected or not np.isfinite(hx.values).all():
+        if hx["year"].values.tolist() != expected:
             status[model] = f"no entra: hindcast incompleto ({hx.sizes['year']} de {len(expected)} años)"
+            continue
+        if not np.isfinite(hx.values).all():
+            status[model] = f"no entra: hindcast con {float((~np.isfinite(hx.values)).mean()):.1%} de NaN o infinitos"
             continue
         if hz["year"].values.tolist() != [forecast_year]:
             status[model] = "no entra: sin pronóstico para el inicio"
+            continue
+        if not np.isfinite(hz.values).all():
+            status[model] = f"no entra: pronóstico con {float((~np.isfinite(hz.values)).mean()):.1%} de NaN o infinitos"
             continue
         mean = float(hx.mean())
         if not lo <= mean <= hi:
@@ -129,12 +136,13 @@ def build(cfg: dict, variable: str, month: int, forecast_year: int, years: tuple
                              f"{lo}..{hi} {VARIABLES[variable].units}")
         x.append(to_grid(hx, lat, lon))
         z.append(to_grid(hz, lat, lon))
+        lon_original[model] = hx.attrs["lon_original"]
         status[model] = "entra"
     if not x:
         raise RuntimeError(f"ningún modelo NMME cubre {years[0]}–{years[1]} y el inicio "
                            f"{forecast_year}-{month:02d}: " +
                            "; ".join(f"{m} {s}" for m, s in status.items()))
-    ex = xr.concat(x, "model").mean("model")
-    ez = xr.concat(z, "model").mean("model")
-    ex.attrs = ez.attrs = {"units": VARIABLES[variable].units}
+    ex = xr.concat(x, "model").mean("model", skipna=False)
+    ez = xr.concat(z, "model").mean("model", skipna=False)
+    ex.attrs = ez.attrs = {"units": VARIABLES[variable].units, "lon_original": lon_original}
     return ex, ez, status
