@@ -149,8 +149,8 @@ contra el bucle de preguntas ignora sus cuadros. Ninguna de las dos se ha probad
 bash kairos.sh --region global --cpt
 ```
 
-Funciona con todo el mapa (rejilla 180 × 360 a 1°) y con CPT. Cuesta unos 3,5 GB de GRIB por
-variable en `data/raw/` (más el NMME), colas del CDS de varios minutos por solicitud, unos
+Funciona con todo el mapa (rejilla 180 × 360 a 1°) y con CPT. Cuesta unos 2 GB de GRIB por
+variable en `data/raw/` (unos 4,4 GB las dos, más el NMME), colas del CDS de varios minutos por solicitud, unos
 4,5 GB de RAM en el pico y unos 4 minutos de proceso con las descargas en caché. Tenga en
 cuenta:
 
