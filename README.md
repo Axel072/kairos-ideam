@@ -217,3 +217,36 @@ tests/                    pruebas (datos sintéticos y GRIB mini reales en tests
 docs/                     predictando (Y) del IDEAM
 data/                     no se versiona (raw/ descargas, processed/, cpt/)
 ```
+
+## Créditos y cómo citar
+
+Trabajo para el IDEAM, desarrollado en el TPI 2026-2 de la Universidad Nacional de Colombia por
+el **equipo kairos**:
+
+- Nicolas Fuentes Castellar
+- Axel Gomez Moreno
+- Franklin Peña Camargo
+- Mayerly Melo
+- Geronimo Navia
+- Janpier Sebastian Zuñiga
+
+Si usa este repositorio o parte de él, cítelo e indique que es un trabajo para el IDEAM:
+
+> Equipo kairos: Nicolas Fuentes Castellar, Axel Gomez Moreno, Franklin Peña Camargo, Mayerly
+> Melo, Geronimo Navia y Janpier Sebastian Zuñiga (2026). *kairos: preparación de pronósticos
+> estacionales para CPT*. Trabajo para el IDEAM, TPI 2026-2, Universidad Nacional de Colombia.
+> https://github.com/Axel072/kairos-ideam
+
+## Atribución de los datos
+
+Los pronósticos de NCEP, DWD y BOM se descargan del Climate Data Store de Copernicus, dataset
+`seasonal-monthly-single-levels` (DOI [10.24381/cds.68dd14c3](https://doi.org/10.24381/cds.68dd14c3)),
+con licencia CC-BY y una licencia adicional para los aportes de centros no europeos. Quien
+publique productos hechos con estos datos debe incluir este aviso, con el año que corresponda:
+
+> Contains modified Copernicus Climate Change Service information 2026. Neither the European
+> Commission nor ECMWF is responsible for any use that may be made of the Copernicus information
+> or data it contains.
+
+El NMME (IRI Data Library) y CHIRPS (Climate Hazards Center, UCSB) son fuentes aparte, con sus
+propias condiciones de citación.
